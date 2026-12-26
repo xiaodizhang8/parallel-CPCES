@@ -37,12 +37,33 @@ class StringConstraints:
                 if effect in predicate_graph[i + 1]:
                     new_predicate_graph.add(effect)
                     new_predicate_graph = new_predicate_graph | set(conditions)
+                    new_predicate_graph = new_predicate_graph | self.positive_facts(conditions)
+
+            # A delete effect on a relevant fact makes its conditions relevant as well.
+            # Without this, a fact that occurs only in the condition of a delete effect
+            # gets no transition constraint and the solver can pick its value at every step.
+            for del_effect in action.all_del_effects:
+                conditions = del_effect[0]
+                effect = del_effect[1]
+                if effect.negate() in predicate_graph[i + 1] or effect in predicate_graph[i + 1]:
+                    new_predicate_graph = new_predicate_graph | set(conditions)
+                    new_predicate_graph = new_predicate_graph | self.positive_facts(conditions)
 
             for precondition in action.all_preconditions:
                 new_predicate_graph.add(precondition)
 
             predicate_graph[i] = new_predicate_graph | predicate_graph[i + 1]
         self.predicate_graph = predicate_graph
+
+    def positive_facts(self, literals):
+        # The facts mentioned by a collection of literals, as positive atoms.
+        res = set()
+        for literal in literals:
+            if isinstance(literal, NegatedAtom):
+                res.add(literal.negate())
+            elif isinstance(literal, Atom):
+                res.add(literal)
+        return res
 
     def get_regression_assert(self):
 
@@ -97,46 +118,55 @@ class StringConstraints:
                 # self.declared_predicate = special_effect.get_predicate(i, self.declared_predicate)
                 asserted.add(self.to_smt(special_effect, i + 1))
 
+            # One equality per fact. If an action has several add effects (or several delete
+            # effects) on the same fact, their conditions are combined in a single equality.
+            # Writing one equality per effect makes the constraints contradictory whenever
+            # exactly one of the conditions holds.
+            add_conditions = dict()  # fact -> conditions of all its add effects in this action
             for add_effect in action.all_add_effects:
-                conditions = Conjunction(add_effect[0])
                 effect = add_effect[1]
                 if effect in special_effects:
                     continue
+                if effect not in add_conditions.keys():
+                    add_conditions[effect] = []
+                add_conditions[effect].append(Conjunction(add_effect[0]))
+            for effect, condition_list in add_conditions.items():
                 if effect in predicates:
                     res += '(= ' + self.to_smt(effect, i + 1) + ' '
                     res += '(or '
-                    res += self.to_smt(conditions, i) + ' '
+                    for conditions in condition_list:
+                        res += self.to_smt(conditions, i) + ' '
                     res += self.to_smt(effect, i) + ' '
                     res += '))'
-                    # self.declared_predicate = effect.get_predicate(i + 1, self.declared_predicate)
-                    # self.declared_predicate = effect.get_predicate(i, self.declared_predicate)
-                    # self.declared_predicate = conditions.get_predicate(i, self.declared_predicate)
                 asserted.add(self.to_smt(effect, i + 1))
+            del_conditions = dict()  # negated fact -> conditions of all its delete effects in this action
             for del_effect in action.all_del_effects:
-                conditions = Conjunction(del_effect[0])
                 effect = del_effect[1]
                 if effect.negate() in special_effects:
                     continue
-                if len(del_effect[0]) == 0:
+                if effect not in del_conditions.keys():
+                    del_conditions[effect] = []
+                del_conditions[effect].append(del_effect[0])
+            for effect, condition_list in del_conditions.items():
+                unconditional = False
+                for conditions in condition_list:
+                    if len(conditions) == 0:
+                        unconditional = True
+                if unconditional:
                     res += '(= '
                     res += self.to_smt(effect.negate(), i + 1) + ' '
                     res += 'false )'
-                    # self.declared_predicate = effect.negate().get_predicate(i + 1, self.declared_predicate)
                     asserted.add(self.to_smt(effect.negate(), i + 1))
                     continue
                 if effect.negate() in predicates or effect in predicates:
                     res += '(= ' + self.to_smt(effect.negate(), i + 1) + ' '
                     res += '(and '
                     res += self.to_smt(effect.negate(), i) + ' '
-                    if len(del_effect[0]) != 0:
+                    for conditions in condition_list:
                         res += '(not '
-                        res += self.to_smt(conditions, i) + ' '
+                        res += self.to_smt(Conjunction(conditions), i) + ' '
                         res += ')'
                     res += '))'
-
-                    # self.declared_predicate = effect.negate().get_predicate(i + 1, self.declared_predicate)
-                    # self.declared_predicate = effect.negate().get_predicate(i, self.declared_predicate)
-                    # self.declared_predicate = conditions.get_predicate(i, self.declared_predicate)
                     asserted.add(self.to_smt(effect.negate(), i + 1))
 
             for predicate in predicates:
@@ -290,10 +320,16 @@ class StringConstraints:
         all_possible_init = set()
         for predicate in self.problem.all_possible_initial:
             all_possible_init.add(predicate.get_formated_expression().replace(' ', '') + '-0')
+        # Facts that are certainly true in the initial state must be true at step 0.
+        initial_true = set()
+        for predicate in self.problem.initial_true:
+            initial_true.add(predicate.get_formated_expression().replace(' ', '') + '-0')
         for predicate in self.declared_predicate.keys():
             res += '(declare-const ' + predicate + ' Bool)\n'
             if predicate.endswith('-0') and predicate not in all_possible_init:
                 res += '(assert (not ' + predicate + '))\n'
+            elif predicate in initial_true:
+                res += '(assert ' + predicate + ')\n'
             # if type == 'true':
             #     res += '(assert ' + predicate + ' )\n'
             # elif type == 'false':
